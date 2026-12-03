@@ -1,0 +1,594 @@
+==== InvoiceItem.java ==== 
+package com.smartdocs.invoiceguard.entity;
+
+import java.math.BigDecimal;
+
+import com.fasterxml.jackson.annotation.JsonIgnore;
+
+import jakarta.persistence.*;
+
+@Entity
+@Table(name = "invoice_items")
+public class InvoiceItem {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+
+    private String description;
+
+    private Integer quantity;
+
+    @Column(precision = 12, scale = 2)
+    private BigDecimal unitPrice;
+
+    @Column(precision = 12, scale = 2)
+    private BigDecimal lineTotal;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "invoice_id")
+    @JsonIgnore
+    private Invoice invoice;
+
+    public Long getId() {
+        return id;
+    }
+
+    public String getDescription() {
+        return description;
+    }
+
+    public void setDescription(String description) {
+        this.description = description;
+    }
+
+    public Integer getQuantity() {
+        return quantity;
+    }
+
+    public void setQuantity(Integer quantity) {
+        this.quantity = quantity;
+    }
+
+    public BigDecimal getUnitPrice() {
+        return unitPrice;
+    }
+
+    public void setUnitPrice(BigDecimal unitPrice) {
+        this.unitPrice = unitPrice;
+    }
+
+    public BigDecimal getLineTotal() {
+        return lineTotal;
+    }
+
+    public void setLineTotal(BigDecimal lineTotal) {
+        this.lineTotal = lineTotal;
+    }
+
+    public Invoice getInvoice() {
+        return invoice;
+    }
+
+    public void setInvoice(Invoice invoice) {
+        this.invoice = invoice;
+    }
+} 
+==== InvoiceController.java ==== 
+package com.smartdocs.invoiceguard.controller;
+
+import java.io.IOException;
+import java.util.List;
+
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.multipart.MultipartFile;
+
+import com.smartdocs.invoiceguard.dto.InvoiceResponse;
+import com.smartdocs.invoiceguard.service.InvoiceService;
+
+@RestController
+@RequestMapping("/api/invoices")
+@CrossOrigin(origins = {
+    "http://localhost:3000",
+    "http://localhost:5173"
+})
+public class InvoiceController {
+
+    private final InvoiceService invoiceService;
+
+    public InvoiceController(InvoiceService invoiceService) {
+        this.invoiceService = invoiceService;
+    }
+
+    @PostMapping(
+        value = "/upload",
+        consumes = MediaType.MULTIPART_FORM_DATA_VALUE
+    )
+    public ResponseEntity<InvoiceResponse> uploadInvoice(
+            @RequestParam("file") MultipartFile file)
+            throws IOException {
+
+        InvoiceResponse response = invoiceService.uploadInvoice(file);
+
+        return ResponseEntity.status(HttpStatus.CREATED).body(response);
+    }
+
+    @GetMapping
+    public ResponseEntity<List<InvoiceResponse>> getAllInvoices() {
+
+        return ResponseEntity.ok(invoiceService.getAllInvoices());
+    }
+
+    @GetMapping("/{id}")
+    public ResponseEntity<InvoiceResponse> getInvoiceById(
+            @PathVariable Long id) {
+
+        return ResponseEntity.ok(
+            invoiceService.getInvoiceById(id)
+        );
+    }
+
+    @PostMapping("/{id}/validate")
+    public ResponseEntity<InvoiceResponse> validateInvoice(
+            @PathVariable Long id) {
+
+        return ResponseEntity.ok(
+            invoiceService.validateInvoice(id)
+        );
+    }
+
+    @PostMapping("/{id}/approve")
+    public ResponseEntity<InvoiceResponse> approveInvoice(
+            @PathVariable Long id) {
+
+        return ResponseEntity.ok(
+            invoiceService.approveInvoice(id)
+        );
+    }
+
+    @PostMapping("/{id}/reject")
+    public ResponseEntity<InvoiceResponse> rejectInvoice(
+            @PathVariable Long id) {
+
+        return ResponseEntity.ok(
+            invoiceService.rejectInvoice(id)
+        );
+    }
+} 
+==== InvoiceService.java ==== 
+package com.smartdocs.invoiceguard.service;
+
+import java.io.IOException;
+import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
+import java.util.List;
+import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.multipart.MultipartFile;
+
+import com.smartdocs.invoiceguard.dto.InvoiceResponse;
+import com.smartdocs.invoiceguard.entity.Invoice;
+import com.smartdocs.invoiceguard.enums.InvoiceStatus;
+import com.smartdocs.invoiceguard.repository.InvoiceRepository;
+
+@Service
+@Transactional
+public class InvoiceService {
+
+    private final InvoiceRepository invoiceRepository;
+    private final PdfExtractionService pdfExtractionService;
+    private final InvoiceValidationService validationService;
+
+    public InvoiceService(
+            InvoiceRepository invoiceRepository,
+            PdfExtractionService pdfExtractionService,
+            InvoiceValidationService validationService) {
+
+        this.invoiceRepository = invoiceRepository;
+        this.pdfExtractionService = pdfExtractionService;
+        this.validationService = validationService;
+    }
+
+    public InvoiceResponse uploadInvoice(MultipartFile file)
+            throws IOException {
+
+        String extractedText = pdfExtractionService.extractText(file);
+
+        Invoice invoice = new Invoice();
+
+        invoice.setOriginalFileName(file.getOriginalFilename());
+        invoice.setExtractedText(extractedText);
+
+        extractInvoiceDetails(extractedText, invoice);
+
+        // Every newly uploaded invoice requires validation.
+        invoice.setStatus(InvoiceStatus.NEEDS_REVIEW);
+
+        Invoice savedInvoice = invoiceRepository.save(invoice);
+
+        return new InvoiceResponse(savedInvoice);
+    }
+
+    private void extractInvoiceDetails(String text, Invoice invoice) {
+
+        // Extract invoice number
+        String invoiceNumber = extractValue(
+            text,
+            "(?im)^\\s*(?:Invoice\\s*(?:Number|No\\.?|#))\\s*[:#-]?\\s*([^\\r\\n]+)"
+        );
+
+        invoice.setInvoiceNumber(cleanValue(invoiceNumber));
+
+        // Extract vendor name using the first non-empty line.
+        String vendorName = text.lines()
+            .map(String::trim)
+            .filter(line -> !line.isEmpty())
+            .findFirst()
+            .orElse(null);
+
+        invoice.setVendorName(cleanValue(vendorName));
+
+        // Extract invoice date
+        String invoiceDate = extractValue(
+            text,
+            "(?im)^\\s*Invoice\\s*Date\\s*[:#-]?\\s*([^\\r\\n]+)"
+        );
+
+        invoice.setInvoiceDate(parseDate(invoiceDate));
+
+        // Extract due date
+        String dueDate = extractValue(
+            text,
+            "(?im)^\\s*Due\\s*Date\\s*[:#-]?\\s*([^\\r\\n]+)"
+        );
+
+        invoice.setDueDate(parseDate(dueDate));
+
+        // Extract subtotal
+        invoice.setSubtotal(extractAmount(
+            text,
+            "(?im)^\\s*Subtotal\\s*[:#-]?\\s*([^\\r\\n]+)"
+        ));
+
+        // Extract tax
+        invoice.setTaxAmount(extractAmount(
+            text,
+            "(?im)^\\s*(?:Tax|Total\\s*Tax)\\s*[:#-]?\\s*([^\\r\\n]+)"
+        ));
+
+        // Extract grand total
+        invoice.setTotalAmount(extractAmount(
+            text,
+            "(?im)^\\s*(?:Grand\\s*Total|Total\\s*Due|Total\\s*Amount|Total)\\s*[:#-]?\\s*([^\\r\\n]+)"
+        ));
+    }
+
+    private String extractValue(String text, String regex) {
+
+        Matcher matcher = Pattern.compile(regex).matcher(text);
+
+        if (matcher.find()) {
+            return matcher.group(1).trim();
+        }
+
+        return null;
+    }
+
+    private String cleanValue(String value) {
+
+        if (value == null) {
+            return null;
+        }
+
+        return value.replaceAll("\\s+", " ").trim();
+    }
+
+    private LocalDate parseDate(String value) {
+
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+
+        String cleaned = value.trim();
+
+        List<DateTimeFormatter> formats = List.of(
+            DateTimeFormatter.ofPattern("dd/MM/yyyy"),
+            DateTimeFormatter.ofPattern("d/M/yyyy"),
+            DateTimeFormatter.ofPattern("dd-MM-yyyy"),
+            DateTimeFormatter.ofPattern("yyyy-MM-dd"),
+            DateTimeFormatter.ofPattern("MMM d, yyyy", Locale.ENGLISH),
+            DateTimeFormatter.ofPattern("MMMM d, yyyy", Locale.ENGLISH)
+        );
+
+        for (DateTimeFormatter formatter : formats) {
+            try {
+                return LocalDate.parse(cleaned, formatter);
+            } catch (DateTimeParseException ignored) {
+                // Try the next supported format.
+            }
+        }
+
+        return null;
+    }
+
+    private BigDecimal extractAmount(String text, String regex) {
+
+        String value = extractValue(text, regex);
+
+        if (value == null) {
+            return null;
+        }
+
+        Matcher matcher = Pattern.compile(
+            "-?\\d[\\d,]*(?:\\.\\d{1,2})?"
+        ).matcher(value);
+
+        if (matcher.find()) {
+            try {
+                return new BigDecimal(
+                    matcher.group().replace(",", "")
+                );
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+
+        return null;
+    }
+
+    @Transactional(readOnly = true)
+    public List<InvoiceResponse> getAllInvoices() {
+
+        return invoiceRepository.findAll()
+            .stream()
+            .map(InvoiceResponse::new)
+            .toList();
+    }
+
+    @Transactional(readOnly = true)
+    public InvoiceResponse getInvoiceById(Long id) {
+
+        Invoice invoice = findInvoice(id);
+
+        return new InvoiceResponse(invoice);
+    }
+
+    public InvoiceResponse validateInvoice(Long id) {
+
+        Invoice invoice = findInvoice(id);
+
+        if (invoice.getStatus() == InvoiceStatus.APPROVED ||
+                invoice.getStatus() == InvoiceStatus.REJECTED) {
+            throw new IllegalStateException(
+                "A finalised invoice cannot be validated again."
+            );
+        }
+
+        List<String> issues = validationService.validate(invoice);
+
+        if (issues.isEmpty()) {
+            invoice.setStatus(InvoiceStatus.READY_FOR_REVIEW);
+            invoice.setValidationIssues("No validation issues detected.");
+        } else {
+            invoice.setStatus(InvoiceStatus.NEEDS_REVIEW);
+            invoice.setValidationIssues(String.join(" ", issues));
+        }
+
+        return new InvoiceResponse(invoiceRepository.save(invoice));
+    }
+
+    public InvoiceResponse approveInvoice(Long id) {
+
+        Invoice invoice = findInvoice(id);
+
+        if (invoice.getStatus() != InvoiceStatus.READY_FOR_REVIEW) {
+            throw new IllegalStateException(
+                "Invoice must pass validation before approval."
+            );
+        }
+
+        invoice.setStatus(InvoiceStatus.APPROVED);
+        invoice.setValidationIssues("Approved by human reviewer.");
+
+        return new InvoiceResponse(invoiceRepository.save(invoice));
+    }
+
+    public InvoiceResponse rejectInvoice(Long id) {
+
+        Invoice invoice = findInvoice(id);
+
+        if (invoice.getStatus() == InvoiceStatus.APPROVED ||
+                invoice.getStatus() == InvoiceStatus.REJECTED) {
+            throw new IllegalStateException(
+                "This invoice has already been finalised."
+            );
+        }
+
+        invoice.setStatus(InvoiceStatus.REJECTED);
+        invoice.setValidationIssues("Rejected by human reviewer.");
+
+        return new InvoiceResponse(invoiceRepository.save(invoice));
+    }
+
+    private Invoice findInvoice(Long id) {
+
+        return invoiceRepository.findById(id)
+            .orElseThrow(() ->
+                new IllegalArgumentException(
+                    "Invoice not found with ID: " + id
+                )
+            );
+    }
+} 
+==== InvoiceResponse.java ==== 
+package com.smartdocs.invoiceguard.dto;
+
+import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+
+import com.smartdocs.invoiceguard.entity.Invoice;
+import com.smartdocs.invoiceguard.enums.InvoiceStatus;
+
+public class InvoiceResponse {
+
+    private Long id;
+    private String vendorName;
+    private String invoiceNumber;
+    private LocalDate invoiceDate;
+    private LocalDate dueDate;
+    private BigDecimal subtotal;
+    private BigDecimal taxAmount;
+    private BigDecimal totalAmount;
+    private String originalFileName;
+    private InvoiceStatus status;
+    private String validationIssues;
+    private LocalDateTime uploadedAt;
+
+    public InvoiceResponse(Invoice invoice) {
+        this.id = invoice.getId();
+        this.vendorName = invoice.getVendorName();
+        this.invoiceNumber = invoice.getInvoiceNumber();
+        this.invoiceDate = invoice.getInvoiceDate();
+        this.dueDate = invoice.getDueDate();
+        this.subtotal = invoice.getSubtotal();
+        this.taxAmount = invoice.getTaxAmount();
+        this.totalAmount = invoice.getTotalAmount();
+        this.originalFileName = invoice.getOriginalFileName();
+        this.status = invoice.getStatus();
+        this.validationIssues = invoice.getValidationIssues();
+        this.uploadedAt = invoice.getUploadedAt();
+    }
+
+    public Long getId() {
+        return id;
+    }
+
+    public String getVendorName() {
+        return vendorName;
+    }
+
+    public String getInvoiceNumber() {
+        return invoiceNumber;
+    }
+
+    public LocalDate getInvoiceDate() {
+        return invoiceDate;
+    }
+
+    public LocalDate getDueDate() {
+        return dueDate;
+    }
+
+    public BigDecimal getSubtotal() {
+        return subtotal;
+    }
+
+    public BigDecimal getTaxAmount() {
+        return taxAmount;
+    }
+
+    public BigDecimal getTotalAmount() {
+        return totalAmount;
+    }
+
+    public String getOriginalFileName() {
+        return originalFileName;
+    }
+
+    public InvoiceStatus getStatus() {
+        return status;
+    }
+
+    public String getValidationIssues() {
+        return validationIssues;
+    }
+
+    public LocalDateTime getUploadedAt() {
+        return uploadedAt;
+    }
+} 
+==== PdfExtractionService.java ==== 
+package com.smartdocs.invoiceguard.service;
+
+import java.io.IOException;
+
+import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.text.PDFTextStripper;
+import org.springframework.stereotype.Service;
+import org.springframework.web.multipart.MultipartFile;
+
+@Service
+public class PdfExtractionService {
+
+    public String extractText(MultipartFile file) throws IOException {
+
+        if (file == null || file.isEmpty()) {
+            throw new IllegalArgumentException("Please upload a PDF file.");
+        }
+
+        String filename = file.getOriginalFilename();
+
+        if (filename == null ||
+                !filename.toLowerCase().endsWith(".pdf")) {
+            throw new IllegalArgumentException("Only PDF files are allowed.");
+        }
+
+        try (PDDocument document = Loader.loadPDF(file.getBytes())) {
+
+            PDFTextStripper stripper = new PDFTextStripper();
+
+            String extractedText = stripper.getText(document);
+
+            if (extractedText == null || extractedText.isBlank()) {
+                throw new IllegalArgumentException(
+                    "No readable text found. This may be a scanned PDF; OCR is required."
+                );
+            }
+
+            return extractedText;
+        }
+    }
+} 
+==== InvoiceRepository.java ==== 
+package com.smartdocs.invoiceguard.repository;
+
+import java.util.Optional;
+
+import org.springframework.data.jpa.repository.JpaRepository;
+
+import com.smartdocs.invoiceguard.entity.Invoice;
+
+public interface InvoiceRepository
+        extends JpaRepository<Invoice, Long> {
+
+    boolean existsByVendorNameIgnoreCaseAndInvoiceNumberIgnoreCase(
+        String vendorName,
+        String invoiceNumber
+    );
+
+    boolean existsByVendorNameIgnoreCaseAndInvoiceNumberIgnoreCaseAndIdNot(
+        String vendorName,
+        String invoiceNumber,
+        Long id
+    );
+} 
+==== InvoiceStatus.java ==== 
+package com.smartdocs.invoiceguard.enums;
+
+public enum InvoiceStatus {
+    NEEDS_REVIEW,
+    READY_FOR_REVIEW,
+    APPROVED,
+    REJECTED
+}
